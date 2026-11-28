@@ -105,29 +105,29 @@
 +// Replacement AUX traffic calls the original directly, so it can never re-enter
 +// this hook. Begin/end records are emitted in pairs, so every replacement stays
 +// visible in the next capture.
-+static uint32_t tglRateAuxWrite(void *port, uint32_t address, void *data, uint32_t length, void *caller) {
++static uint32_t tglRateAuxWrite(bool bootstrapReady, mach_vm_address_t orgWriteAUX, void *port, uint32_t address, void *data, uint32_t length, void *caller) {
 +	using TGLWriteAUXFn = uint32_t (*)(void *, uint32_t, void *, uint32_t);
 +	tglDPCDRecord(port, address, data, length, true, false, 0, caller);
-+	const auto r = tglInvokeBootstrapAUX(callbackXE->tglBootstrapAUXReady, 1, port, [&] {
-+		return reinterpret_cast<TGLWriteAUXFn>(callbackXE->orgTGLWriteAUX)(port, address, data, length);
++	const auto r = tglInvokeBootstrapAUX(bootstrapReady, 1, port, [&] {
++		return reinterpret_cast<TGLWriteAUXFn>(orgWriteAUX)(port, address, data, length);
 +	});
 +	tglDPCDRecord(port, address, data, length, true, true, r, caller);
 +	return r;
 +}
 +
-+static uint32_t tglRateAuxRead(void *port, uint32_t address, void *data, uint32_t length, void *caller) {
++static uint32_t tglRateAuxRead(bool bootstrapReady, mach_vm_address_t orgReadAUX, void *port, uint32_t address, void *data, uint32_t length, void *caller) {
 +	using TGLReadAUXFn = uint32_t (*)(void *, uint32_t, void *, uint32_t);
 +	tglDPCDRecord(port, address, data, length, false, false, 0, caller);
-+	const auto r = tglInvokeBootstrapAUX(callbackXE->tglBootstrapAUXReady, 0, port, [&] {
-+		return reinterpret_cast<TGLReadAUXFn>(callbackXE->orgTGLReadAUX)(port, address, data, length);
++	const auto r = tglInvokeBootstrapAUX(bootstrapReady, 0, port, [&] {
++		return reinterpret_cast<TGLReadAUXFn>(orgReadAUX)(port, address, data, length);
 +	});
 +	tglDPCDRecord(port, address, data, length, false, true, r, caller);
 +	return r;
 +}
 +
-+static bool tglRateIntercept(void *port, uint32_t address, void *data, uint32_t length, void *caller, uint32_t &result) {
++static bool tglRateIntercept(bool bootstrapReady, mach_vm_address_t orgWriteAUX, mach_vm_address_t orgReadAUX, void *port, uint32_t address, void *data, uint32_t length, void *caller, uint32_t &result) {
 +	if (address != 0x100 || length != 2 || !data) return false;
-+	if (!tglRateEnabled() || !callbackXE->orgTGLWriteAUX || !callbackXE->orgTGLReadAUX) return false;
++	if (!tglRateEnabled() || !orgWriteAUX || !orgReadAUX) return false;
 +	// Count every donor LINK_BW_SET, before the capability gates, so a closed
 +	// gate is distinguishable from a hook that was never called.
 +	++tglRateSeen;
@@ -152,12 +152,12 @@
 +	tglRateLastRequest = b[0]; tglRateLastLane = b[1]; tglRateLastIndex = uint32_t(index);
 +	uint8_t laneByte = b[1];
 +	uint8_t rateByte = static_cast<uint8_t>(index);
-+	const auto laneResult = tglRateAuxWrite(port, 0x101, &laneByte, 1, caller);
-+	const auto rateResult = laneResult ? 0xFFFFFFFFU : tglRateAuxWrite(port, 0x115, &rateByte, 1, caller);
++	const auto laneResult = tglRateAuxWrite(bootstrapReady, orgWriteAUX, port, 0x101, &laneByte, 1, caller);
++	const auto rateResult = laneResult ? 0xFFFFFFFFU : tglRateAuxWrite(bootstrapReady, orgWriteAUX, port, 0x115, &rateByte, 1, caller);
 +	tglRateLastLaneResult = laneResult; tglRateLastRateResult = rateResult;
 +	if (!laneResult && !rateResult) {
 +		uint8_t readback {};
-+		tglRateLastReadback = tglRateAuxRead(port, 0x115, &readback, 1, caller) ? 0xFFFFFFFFU : readback;
++		tglRateLastReadback = tglRateAuxRead(bootstrapReady, orgReadAUX, port, 0x115, &readback, 1, caller) ? 0xFFFFFFFFU : readback;
 +		++tglRateApplied;
 +		tglRatePublish();
 +		// The suppressed 0x100 is never issued: LINK_BW_SET stays 0x00, which is
@@ -171,7 +171,7 @@
 +	// changed sink state, so this is a best effort, not a bit-identical restore.
 +	++tglRateFallback;
 +	tglRateLastReadback = 0xFFFFFFFFU;
-+	const auto replay = tglRateAuxWrite(port, 0x100, data, 2, caller);
++	const auto replay = tglRateAuxWrite(bootstrapReady, orgWriteAUX, port, 0x100, data, 2, caller);
 +	tglRatePublish();
 +	result = replay;
 +	return true;
@@ -192,7 +192,7 @@
  	auto caller = __builtin_return_address(0);
 +	// U9311: rewrite a donor LINK_BW_SET write into 0x101 + 0x115.
 +	uint32_t rateReplacement {};
-+	if (tglRateIntercept(port, address, data, length, caller, rateReplacement)) return rateReplacement;
++	if (tglRateIntercept(callbackXE->tglBootstrapAUXReady, callbackXE->orgTGLWriteAUX, callbackXE->orgTGLReadAUX, port, address, data, length, caller, rateReplacement)) return rateReplacement;
  	tglDPCDRecord(port, address, data, length, true, false, 0, caller);
  	const auto r = tglInvokeBootstrapAUX(callbackXE->tglBootstrapAUXReady, 1, port, [&] {
  		return FunctionCast(wrapTGLWriteAUX, callbackXE->orgTGLWriteAUX)(port, address, data, length);
