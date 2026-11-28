@@ -1,0 +1,198 @@
+--- a/WhateverXe/kern_xe.cpp
++++ b/WhateverXe/kern_xe.cpp
+@@ -20857,6 +20857,178 @@
+ 	tglObservePath(nullptr, path, 5, true, 0, 0, caller);
+ 	tglObserveScanout(fb, nullptr, 3, true, 0);
+ }
++// --- U9311: eDP 1.4 rate select (LINK_RATE_SET 0x115) ---------------------
++// The donor writes LINK_BW_SET (0x100) only. A sink reporting DPCD 0x001 ==
++// 0x00 must be told the rate through LINK_RATE_SET (0x115) instead, otherwise
++// lane training never leaves clock recovery and LANE0_1_STATUS stays 0x00.
++// This block turns each donor 0x100 write into 0x101 + 0x115. Opt-in with
++// -wex-edp-ratesel; every other port, and every non-eDP sink, is untouched.
++struct TGLRateCapability {
++	uint8_t maxRate {};
++	uint8_t cfgCap {};
++	uint8_t table[16] {};
++	bool haveMaxRate {}, haveCfgCap {}, haveTable {};
++};
++
++static TGLRateCapability tglRatePorts[9] {};
++static volatile int tglRateBusy {};
++static int tglRateRequested = -1;
++
++// Releases the replacement critical section on every exit path, including any
++// early return added later. Only the owner of the exchange may release.
++struct TGLRateBusyGuard {
++	bool owned {};
++	explicit TGLRateBusyGuard(bool acquired) : owned(acquired) {}
++	~TGLRateBusyGuard() { if (owned) __atomic_store_n(&tglRateBusy, 0, __ATOMIC_RELEASE); }
++	TGLRateBusyGuard(const TGLRateBusyGuard &) = delete;
++	TGLRateBusyGuard &operator =(const TGLRateBusyGuard &) = delete;
++};
++
++static void tglRatePublish();
++
++static bool tglRateEnabled() {
++	if (tglRateRequested < 0) {
++		tglRateRequested = checkKernelArgument("-wex-edp-ratesel") ? 1 : 0;
++		// Publish the receipt as soon as the gate is resolved, so an absent
++		// property means the boot argument never reached the kext, while an
++		// all-zero counter block means the boot argument works and no donor
++		// 0x100 write was ever intercepted.
++		if (tglRateRequested) tglRatePublish();
++	}
++	return tglRateRequested == 1;
++}
++
++static TGLRateCapability *tglRatePort(void *port) {
++	if (!port) return nullptr;
++	auto config = *reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(port) + 0x548);
++	if (!config || config[0] >= 9) return nullptr;
++	return &tglRatePorts[config[0]];
++}
++
++static uint32_t tglRateSeen {}, tglRateHits {}, tglRateApplied {}, tglRateFallback {};
++static uint32_t tglRateLastRequest {}, tglRateLastLane {}, tglRateLastIndex {};
++static uint32_t tglRateLastReadback {}, tglRateLastLaneResult {}, tglRateLastRateResult {};
++
++// Diagnostic receipt: {1, donor 0x100 writes seen, intercepted, applied,
++// fallback, donor bw code, donor lane byte, rate index written to 0x115,
++// 0x115 read back, 0x101 result, 0x115 result}.
++static void tglRatePublish() {
++	uint32_t v[11] {1, tglRateSeen, tglRateHits, tglRateApplied, tglRateFallback,
++		tglRateLastRequest, tglRateLastLane, tglRateLastIndex, tglRateLastReadback,
++		tglRateLastLaneResult, tglRateLastRateResult};
++	IORegistryEntry::getRegistryRoot()->setProperty("TGLOptionalRateApplied", v, sizeof(v));
++}
++
++// Cache the capability blocks the donor already reads. No extra AUX IO: 0x000
++// and 0x010 come from getDPCDInfo, 0x00D either from the 0x000 block at offset
++// 0x0D or from its own read. Caching only happens on a successful read, so a
++// failed or short transfer can never poison a later decision.
++static void tglRateObserveRead(void *port, uint32_t address, const void *data, uint32_t length, uint32_t result) {
++	if (result || !data || !tglRateEnabled()) return;
++	if (address != 0x000 && address != 0x00D && address != 0x010) return;
++	auto c = tglRatePort(port);
++	if (!c) return;
++	const auto *b = static_cast<const uint8_t *>(data);
++	if (address == 0x000 && length >= 2) {
++		// The rate table is only valid for the capability block that authorised
++		// it. A later 0x000 read reporting a different MAX_LINK_RATE or config
++		// byte drops the table instead of pairing stale entries with new bits.
++		const bool drift = c->haveTable && (c->maxRate != b[1] || (length > 0x0D && c->cfgCap != b[0x0D]));
++		c->maxRate = b[1]; c->haveMaxRate = true;
++		if (length > 0x0D) { c->cfgCap = b[0x0D]; c->haveCfgCap = true; }
++		if (drift) { memset(c->table, 0, sizeof(c->table)); c->haveTable = false; }
++	} else if (address == 0x00D && length >= 1) {
++		c->cfgCap = b[0]; c->haveCfgCap = true;
++	} else if (address == 0x010 && length >= 16) {
++		memcpy(c->table, b, 16); c->haveTable = true;
++	}
++}
++
++// Same normalisation the donor applies (raw*2/2700 equals the legacy BW code),
++// so the index can never diverge from the meaning the donor assigned to it.
++static int tglRateIndex(const uint8_t *table, uint8_t bwCode) {
++	for (unsigned k = 0; k < 8; ++k) {
++		const uint32_t raw = uint32_t(table[2 * k]) | (uint32_t(table[2 * k + 1]) << 8);
++		if (raw < 1350) continue;
++		if ((raw * 2U) / 2700U == bwCode) return int(k);
++	}
++	return -1;
++}
++
++// Replacement AUX traffic calls the original directly, so it can never re-enter
++// this hook. Begin/end records are emitted in pairs, so every replacement stays
++// visible in the next capture.
++static uint32_t tglRateAuxWrite(void *port, uint32_t address, void *data, uint32_t length, void *caller) {
++	using TGLWriteAUXFn = uint32_t (*)(void *, uint32_t, void *, uint32_t);
++	tglDPCDRecord(port, address, data, length, true, false, 0, caller);
++	const auto r = tglInvokeBootstrapAUX(callbackXE->tglBootstrapAUXReady, 1, port, [&] {
++		return reinterpret_cast<TGLWriteAUXFn>(callbackXE->orgTGLWriteAUX)(port, address, data, length);
++	});
++	tglDPCDRecord(port, address, data, length, true, true, r, caller);
++	return r;
++}
++
++static uint32_t tglRateAuxRead(void *port, uint32_t address, void *data, uint32_t length, void *caller) {
++	using TGLReadAUXFn = uint32_t (*)(void *, uint32_t, void *, uint32_t);
++	tglDPCDRecord(port, address, data, length, false, false, 0, caller);
++	const auto r = tglInvokeBootstrapAUX(callbackXE->tglBootstrapAUXReady, 0, port, [&] {
++		return reinterpret_cast<TGLReadAUXFn>(callbackXE->orgTGLReadAUX)(port, address, data, length);
++	});
++	tglDPCDRecord(port, address, data, length, false, true, r, caller);
++	return r;
++}
++
++static bool tglRateIntercept(void *port, uint32_t address, void *data, uint32_t length, void *caller, uint32_t &result) {
++	if (address != 0x100 || length != 2 || !data) return false;
++	if (!tglRateEnabled() || !callbackXE->orgTGLWriteAUX || !callbackXE->orgTGLReadAUX) return false;
++	// Count every donor LINK_BW_SET, before the capability gates, so a closed
++	// gate is distinguishable from a hook that was never called.
++	++tglRateSeen;
++	tglRatePublish();
++	// Port filter, fail closed and silent. TGL eDP is DDI_A (0); an external
++	// sink on any other DDI keeps the untouched legacy statement.
++	auto config = *reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(port) + 0x548);
++	if (!config || config[0] != 0) return false;
++	auto c = tglRatePort(port);
++	if (!c) return false;
++	if (!c->haveCfgCap || !(c->cfgCap & 0x08)) return false;   // eDP display control
++	if (!c->haveMaxRate || c->maxRate != 0x00) return false;   // link rate from the table
++	if (!c->haveTable) return false;
++	auto *b = static_cast<uint8_t *>(data);
++	const int index = tglRateIndex(c->table, b[0]);
++	if (index < 0) return false;
++	// A genuinely concurrent second 0x100 cannot be excluded statically, so
++	// fail closed: issue no replacement and keep the donor's own error branch.
++	if (__atomic_exchange_n(&tglRateBusy, 1, __ATOMIC_ACQ_REL)) return false;
++	const TGLRateBusyGuard guard {true};
++	++tglRateHits;
++	tglRateLastRequest = b[0]; tglRateLastLane = b[1]; tglRateLastIndex = uint32_t(index);
++	uint8_t laneByte = b[1];
++	uint8_t rateByte = static_cast<uint8_t>(index);
++	const auto laneResult = tglRateAuxWrite(port, 0x101, &laneByte, 1, caller);
++	const auto rateResult = laneResult ? 0xFFFFFFFFU : tglRateAuxWrite(port, 0x115, &rateByte, 1, caller);
++	tglRateLastLaneResult = laneResult; tglRateLastRateResult = rateResult;
++	if (!laneResult && !rateResult) {
++		uint8_t readback {};
++		tglRateLastReadback = tglRateAuxRead(port, 0x115, &readback, 1, caller) ? 0xFFFFFFFFU : readback;
++		++tglRateApplied;
++		tglRatePublish();
++		// The suppressed 0x100 is never issued: LINK_BW_SET stays 0x00, which is
++		// the value the sink expects when LINK_RATE_SET selects the rate.
++		result = 0;
++		return true;
++	}
++	// Replacement failed. Replay the suppressed statement and report the
++	// replay's own result, so the donor follows the branch a real 0x100 write
++	// would have produced. An AUX write that reported failure may still have
++	// changed sink state, so this is a best effort, not a bit-identical restore.
++	++tglRateFallback;
++	tglRateLastReadback = 0xFFFFFFFFU;
++	const auto replay = tglRateAuxWrite(port, 0x100, data, 2, caller);
++	tglRatePublish();
++	result = replay;
++	return true;
++}
+ 
+ uint32_t XE::wrapTGLReadAUX(void *port, uint32_t address, void *data, uint32_t length) {
+ 	auto caller = __builtin_return_address(0);
+@@ -20865,11 +21037,16 @@
+ 		return FunctionCast(wrapTGLReadAUX, callbackXE->orgTGLReadAUX)(port, address, data, length);
+ 	});
+ 	tglDPCDRecord(port, address, data, length, false, true, r, caller);
++	// U9311: cache DPCD 0x000/0x00D/0x010 for the rate-select replacement.
++	tglRateObserveRead(port, address, data, length, r);
+ 	return r;
+ }
+ 
+ uint32_t XE::wrapTGLWriteAUX(void *port, uint32_t address, void *data, uint32_t length) {
+ 	auto caller = __builtin_return_address(0);
++	// U9311: rewrite a donor LINK_BW_SET write into 0x101 + 0x115.
++	uint32_t rateReplacement {};
++	if (tglRateIntercept(port, address, data, length, caller, rateReplacement)) return rateReplacement;
+ 	tglDPCDRecord(port, address, data, length, true, false, 0, caller);
+ 	const auto r = tglInvokeBootstrapAUX(callbackXE->tglBootstrapAUXReady, 1, port, [&] {
+ 		return FunctionCast(wrapTGLWriteAUX, callbackXE->orgTGLWriteAUX)(port, address, data, length);
