@@ -1,0 +1,141 @@
+name: build-whateverxe-edp-ratesel
+
+# 手动触发，或向 main 推送 patches/ 与 workflow 时自动触发
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'patches/**'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # 与上游 0.8.6 官方 CI 完全一致的 Intel runner，避免 x86_64 交叉编译带来的 ABI 变数
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+
+    steps:
+      # ---------- 1. 本仓库（补丁） ----------
+      - name: Checkout patch repo
+        uses: actions/checkout@v4
+        with:
+          path: src
+          persist-credentials: false
+
+      # ---------- 2. WhateverXe 0.8.6 源码（按 tag 对应的 commit 锁定） ----------
+      - name: Checkout WhateverXe 0.8.6
+        uses: actions/checkout@v4
+        with:
+          repository: b00t0x/WhateverXe
+          ref: 30f6604585988a80a6cc5e469f17c8b4da1a27d2   # tag 0.8.6
+          path: wex
+          persist-credentials: false
+
+      # ---------- 3. MacKernelSDK（按上游 CI 锁定的 commit） ----------
+      - name: Checkout MacKernelSDK
+        uses: actions/checkout@v4
+        with:
+          repository: acidanthera/MacKernelSDK
+          ref: 05094e5e88cec7caedbfb35e8449ed0db94bf95b
+          path: wex/MacKernelSDK
+          persist-credentials: false
+
+      # ---------- 4. Lilu 1.7.2（只取 Headers + Library 做开发树） ----------
+      - name: Checkout Lilu 1.7.2
+        uses: actions/checkout@v4
+        with:
+          repository: acidanthera/Lilu
+          ref: 1.7.2
+          path: wex/build/dependencies/Lilu
+          persist-credentials: false
+
+      - name: Prepare Lilu development tree
+        shell: bash
+        working-directory: wex
+        run: |
+          set -euo pipefail
+          mkdir -p Lilu.kext/Contents/Resources
+          ln -s "$GITHUB_WORKSPACE/wex/build/dependencies/Lilu/Lilu/Headers" Lilu.kext/Contents/Resources/Headers
+          ln -s "$GITHUB_WORKSPACE/wex/build/dependencies/Lilu/Lilu/Library" Lilu.kext/Contents/Resources/Library
+          test -f Lilu.kext/Contents/Resources/Library/plugin_start.cpp
+          test -d Lilu.kext/Contents/Resources/Headers
+          test -f MacKernelSDK/Library/x86_64/libkmod.a
+          echo "依赖树就绪"
+
+      # ---------- 5. 基线校验 + 打补丁 ----------
+      - name: Verify baseline and apply patch
+        shell: bash
+        working-directory: wex
+        run: |
+          set -euo pipefail
+          EXP=9c2f92f53ec2a12905cbd04fc7e81ffcddd802c2364e0ae84c5d83184b83f542
+          GOT=$(shasum -a 256 WhateverXe/kern_xe.cpp | cut -d' ' -f1)
+          echo "kern_xe.cpp sha256 = $GOT"
+          if [ "$GOT" != "$EXP" ]; then
+            echo "::error::基线哈希不匹配，拒绝打补丁（防止错位改动）。期望 $EXP"
+            exit 1
+          fi
+          echo "基线匹配 OK"
+          P="$GITHUB_WORKSPACE/src/patches/0001-TGL-edp-rate-select-0.8.6.patch"
+          patch -p1 --dry-run < "$P"
+          patch -p1 < "$P"
+          echo "=== 打补丁后新出现的符号 ==="
+          grep -n "tglRateObserveRead\|tglRateIntercept\|TGLOptionalRateApplied\|wex-edp-ratesel" WhateverXe/kern_xe.cpp
+
+      # ---------- 6. 编译 ----------
+      - name: Build RELEASE
+        shell: bash
+        working-directory: wex
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun clang++ --version
+          python3 --version
+          python3 tools/build.py --release --output build/RELEASE
+
+      # ---------- 7. 产物自检 ----------
+      - name: Verify artifact
+        shell: bash
+        working-directory: wex
+        run: |
+          set -euo pipefail
+          K=build/RELEASE/WhateverXe.kext
+          test -f "$K/Contents/MacOS/WhateverXe"
+          echo "=== Info.plist ==="
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$K/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$K/Contents/Info.plist"
+          echo "=== 架构 ==="
+          xcrun lipo -info "$K/Contents/MacOS/WhateverXe"
+          B="$K/Contents/MacOS/WhateverXe"
+          echo "=== 补丁串存在性（应各为 >=1）==="
+          for s in wex-edp-ratesel TGLOptionalRateApplied tglRateIntercept TGLBacklightPWM; do
+            printf '%-26s %s\n' "$s" "$(strings -a "$B" | grep -c "$s" || true)"
+          done
+          echo "=== 大小与哈希 ==="
+          stat -f '%z bytes' "$B"
+          shasum -a 256 "$B" | tee SHA256.txt
+
+      # ---------- 8. 上传 ----------
+      - name: Upload WhateverXe.kext
+        uses: actions/upload-artifact@v4
+        with:
+          name: WhateverXe-edp-ratesel-kext
+          path: wex/build/RELEASE/WhateverXe.kext
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload binary hash
+        uses: actions/upload-artifact@v4
+        with:
+          name: WhateverXe-sha256
+          path: wex/SHA256.txt
+          if-no-files-found: error
+          retention-days: 30
